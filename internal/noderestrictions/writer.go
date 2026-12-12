@@ -149,9 +149,13 @@ func (w Writer) Release(ctx context.Context, nodeName string, nodeUID, crUID typ
 }
 
 // ReleaseOrphaned removes the bookkeeping that the CR with UID crUID owns,
-// and its owners, while a keyed cordon of the boot unit stays in place. The
-// keyed cordon carries no CR owner UID: it belongs to the rejoin protocol,
-// which releases it after sustained health when no CR claims the Node. That
+// and its owners, while a keyed cordon of the boot unit stays in place. It
+// serves every release that may not remove the boot unit's key: the orphan
+// route for owner UIDs whose CR no longer exists, and the non-applicable
+// deleting request - pending behind an older one, or with its target
+// annotation moved away. The keyed cordon carries no CR owner UID: it
+// belongs to the rejoin protocol, which releases it after sustained health
+// when no CR claims the Node. That
 // rejoin release applies to a nonempty key value only: a key with an empty
 // value stays under the known rejoin deferral. The release therefore clears
 // a stale cordon owner but preserves spec.unschedulable while the boot key

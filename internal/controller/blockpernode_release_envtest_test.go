@@ -386,6 +386,43 @@ var _ = Describe("BlockPerNode release and access: restricted and boot release",
 			Expect(releaseHasSbrFinalizer(fixture.request)).To(BeFalse())
 		})
 
+		It("A15b: keeps the keyed cordon when the deleting request's target annotation moved away", func() {
+			// A request whose target annotation moved away is no longer the
+			// episode that would act on the original Node: the claim path
+			// would let a newer request take the Node over. Its release
+			// therefore clears its own cordon ownership but preserves the
+			// boot unit's keyed cordon and condition, which only the acting
+			// episode or the local rejoin protocol may remove.
+			fixture := releaseDeleting(cleanupOptions{acceptedAgo: time.Hour, cordoned: true})
+			releaseSeedBoot(fixture, "incident-moved", true)
+			movedTarget := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: envClaimName("moved-away")}}
+			Expect(k8sClient.Create(ctx, movedTarget)).To(Succeed())
+
+			live := envClaimLiveRequest(fixture.request)
+			if live.Annotations == nil {
+				live.Annotations = map[string]string{}
+			}
+			live.Annotations[annotations.NodeNameAnnotation] = movedTarget.Name
+			Expect(k8sClient.Update(ctx, live)).To(Succeed())
+
+			_, err := cleanupPass(cleanupPeer(fixture), fixture)
+			Expect(err).NotTo(HaveOccurred())
+
+			node := envClaimLiveNode(fixture.node.Name)
+			Expect(envClaimOwnerRecord(node).CordonOwnerUID).To(BeEmpty(),
+				"the moved request's own cordon ownership leaves")
+			Expect(node.Spec.Unschedulable).To(BeTrue(),
+				"the keyed cordon stays: the boot key is not this request's to remove")
+			Expect(releaseHasBootKey(fixture)).To(BeTrue())
+			Expect(releaseHasRejoinCondition(fixture)).To(BeTrue(),
+				"the rejoin condition is not this request's to remove")
+			Expect(releaseHasSbrFinalizer(fixture.request)).To(BeFalse(),
+				"the deletion finishes without the boot release")
+			moved := envClaimLiveNode(movedTarget.Name)
+			Expect(moved.Spec.Unschedulable).To(BeFalse(),
+				"the new target is never touched")
+		})
+
 		It("A16: removes the finalizer without changing a replacement Node of the same name", func() {
 			fixture := cleanupSetup(cleanupOptions{acceptedAgo: time.Hour})
 			boundUID := fixture.node.UID

@@ -141,14 +141,14 @@ func (r *SBRRemediationReconciler) canRelease(key types.NamespacedName, crUID ty
 // lost response re-decides applicability from live requests instead of
 // trusting the selection of an earlier attempt.
 func (r *SBRRemediationReconciler) canReleaseBootApplicable(
-	key types.NamespacedName, crUID, nodeUID types.UID, nodeName string,
+	key types.NamespacedName, crUID types.UID, nodeName string,
 ) noderestrictions.Eligible {
 	release := r.canRelease(key, crUID)
 	return func(ctx context.Context, node *corev1.Node, record noderestrictions.Record) error {
 		if err := release(ctx, node, record); err != nil {
 			return err
 		}
-		applicable, err := r.bootReleaseApplicable(ctx, key, crUID, nodeUID, nodeName)
+		applicable, err := r.bootReleaseApplicable(ctx, key, crUID, nodeName)
 		if err != nil {
 			return err
 		}
@@ -161,13 +161,16 @@ func (r *SBRRemediationReconciler) canReleaseBootApplicable(
 }
 
 // bootReleaseApplicable reports whether the request with key and crUID is the
-// live request that would act on the original Node: no other live request of
-// that Node is older under the creation-time and UID ordering. The selection
-// resolves requests by the saved Node identity, so a changed target annotation
-// cannot move it to another Node's request, and a request that never bound
-// counts only through the target name it still carries.
+// live request that would act on the original Node, under the SAME episode
+// selection the claim path uses: requests match by the target name they
+// CURRENTLY carry, ordered by creation time and UID. A request whose target
+// annotation moved away no longer acts on the original Node - the claim path
+// lets a newer request take the Node over - so it cannot release the boot
+// restriction either; its own recorded restrictions still leave through the
+// saved-UID release. A request that never bound counts through the target
+// name it carries.
 func (r *SBRRemediationReconciler) bootReleaseApplicable(
-	ctx context.Context, key types.NamespacedName, crUID, nodeUID types.UID, nodeName string,
+	ctx context.Context, key types.NamespacedName, crUID types.UID, nodeName string,
 ) (bool, error) {
 	current := &medik8sv1alpha1.StorageBasedRemediation{}
 	if err := r.apiReader.Get(ctx, key, current); err != nil {
@@ -179,6 +182,13 @@ func (r *SBRRemediationReconciler) bootReleaseApplicable(
 	if current.UID != crUID {
 		return false, fmt.Errorf("%w: request %s was replaced", errCannotAct, key)
 	}
+	// The request must still target the original Node by its current name:
+	// an annotation that moved the target elsewhere moved the episode with
+	// it, and whatever request now targets this Node is the one that would
+	// act here.
+	if targetNodeName(current) != nodeName {
+		return false, nil
+	}
 	all, err := r.listAllRequestsLive(ctx)
 	if err != nil {
 		return false, fmt.Errorf("list requests for the boot-release selection: %w", err)
@@ -188,12 +198,14 @@ func (r *SBRRemediationReconciler) bootReleaseApplicable(
 		if other.UID == current.UID {
 			continue
 		}
-		sameNode := other.Status.NodeUID == nodeUID ||
-			(other.Status.NodeUID == "" && targetNodeName(other) == nodeName)
-		if sameNode && isOlderRequest(other, current) {
-			// An older live request exists for the original Node: whether it
-			// is active or itself deleting, this request is not the one that
-			// may release the boot restriction and the rejoin condition.
+		if targetNodeName(other) != nodeName {
+			continue
+		}
+		if isOlderRequest(other, current) {
+			// An older live request still targets the original Node:
+			// whether it is active or itself deleting, this request is not
+			// the one that may release the boot restriction and the rejoin
+			// condition.
 			return false, nil
 		}
 	}
@@ -253,7 +265,7 @@ func (r *SBRRemediationReconciler) releaseOnOriginalNode(
 	// its boot restriction and its rejoin condition. A pending request that
 	// deletes releases only its own readable matching owner fields.
 	applicable, err := r.bootReleaseApplicable(ctx,
-		client.ObjectKeyFromObject(remediation), remediation.UID, nodeUID, nodeName)
+		client.ObjectKeyFromObject(remediation), remediation.UID, nodeName)
 	if err != nil {
 		return err
 	}
@@ -266,7 +278,7 @@ func (r *SBRRemediationReconciler) releaseOnOriginalNode(
 	key := client.ObjectKeyFromObject(remediation)
 	check := r.canRelease(key, remediation.UID)
 	if applicable {
-		check = r.canReleaseBootApplicable(key, remediation.UID, nodeUID, nodeName)
+		check = r.canReleaseBootApplicable(key, remediation.UID, nodeName)
 	}
 	var assumed bool
 	var releaseErr error
@@ -276,11 +288,14 @@ func (r *SBRRemediationReconciler) releaseOnOriginalNode(
 		// unreadable record and the keyed boot-cordon removal belong to it.
 		assumed, releaseErr = r.nodeWriter.ReleaseForEpisode(ctx, nodeName, nodeUID, remediation.UID, check)
 	} else {
-		// A pending deletion releases only its own readable matching owner
-		// fields: the strict operation rejects an unreadable record, never
-		// assumes one, and never touches the boot key or the active
-		// request's cordon.
-		releaseErr = r.nodeWriter.Release(ctx, nodeName, nodeUID, remediation.UID, check)
+		// A deletion that does not own the Node's episode - a pending
+		// request behind an older one, or a request whose target annotation
+		// moved away - releases only its own readable matching owner fields,
+		// with the keyed-cordon precaution: an unreadable record is never
+		// assumed, the boot key is never touched, and an owned cordon the
+		// boot unit's key also carries stays in place, because this release
+		// may not remove that key.
+		releaseErr = r.nodeWriter.ReleaseOrphaned(ctx, nodeName, nodeUID, remediation.UID, check)
 	}
 	if releaseErr != nil {
 		switch {
@@ -362,7 +377,7 @@ func (r *SBRRemediationReconciler) releaseRejoinCondition(
 				errCannotAct, client.ObjectKeyFromObject(remediation))
 		}
 		applicable, err := r.bootReleaseApplicable(ctx,
-			client.ObjectKeyFromObject(remediation), remediation.UID, nodeUID, nodeName)
+			client.ObjectKeyFromObject(remediation), remediation.UID, nodeName)
 		if err != nil {
 			return err
 		}
